@@ -336,8 +336,12 @@ fun AnshNavHost(
                 composable(AnshDestination.Camera.route) {
                     CameraAssistantScreen(
                         uiState = uiState,
+                        voiceState = voiceState,
                         onBack = { navController.popBackStack() },
                         onRequestCameraPermission = onRequestCameraPermission,
+                        onRequestMicPermission = onRequestMicPermission,
+                        onToggleLiveVoice = viewModel::toggleVoiceListening,
+                        onEnsureLiveVoice = viewModel::ensureVoiceListening,
                         onAnalyzeBitmap = viewModel::analyzeCameraBitmap,
                     )
                 }
@@ -384,13 +388,24 @@ fun AnshNavHost(
                     )
                 }
                 composable(AnshDestination.Devices.route) {
+                    val pcStatus by viewModel.pcStatus.collectAsStateWithLifecycle()
+                    val pcScreenBytes by viewModel.pcScreenBytes.collectAsStateWithLifecycle()
+                    val pcBusy by viewModel.pcBusy.collectAsStateWithLifecycle()
                     DevicesScreen(
                         uiState = uiState,
+                        pcStatus = pcStatus,
+                        pcScreenBytes = pcScreenBytes,
+                        pcBusy = pcBusy,
                         onBack = { navController.popBackStack() },
                         onSaveConfig = viewModel::saveDeviceConfig,
                         onScanCast = viewModel::scanCastDevices,
                         onTvAction = viewModel::runTvAction,
                         onWakePc = viewModel::wakePc,
+                        onPairPc = viewModel::pairPc,
+                        onUnpairPc = viewModel::unpairPc,
+                        onRefreshPcStatus = viewModel::refreshPcStatus,
+                        onCapturePcScreen = viewModel::capturePcScreen,
+                        onPcAction = viewModel::runPcAction,
                     )
                 }
                 composable(AnshDestination.Workspace.route) {

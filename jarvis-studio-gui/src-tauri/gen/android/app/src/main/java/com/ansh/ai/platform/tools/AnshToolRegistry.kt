@@ -30,6 +30,7 @@ import com.ansh.ai.data.repository.DailyBriefingBuilder
 import com.ansh.ai.data.repository.DirectWebSearch
 import com.ansh.ai.data.repository.ScheduleRepository
 import com.ansh.ai.data.repository.SecretKeyRepository
+import com.ansh.ai.platform.pc.PcCompanionClient
 import com.ansh.ai.platform.screen.ScreenShareService
 import com.ansh.ai.platform.vision.VisionAnalyzer
 import com.ansh.ai.platform.voice.AnshVoiceHub
@@ -113,6 +114,14 @@ object AnshToolRegistry {
         ToolDefinition("screen_tap", "Tap Screen Button", "Taps Like, Share, Comment, Subscribe, Search or any visible button.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
         ToolDefinition("screen_type", "Type & Search", "Enters text into the open search/text field and submits.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
         ToolDefinition("screen_scroll", "Scroll Screen", "Scrolls active screen up or down.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("screen_swipe", "Swipe Gesture", "Swipes up/down/left/right on ANY app (Reels, Shorts, Stories, feeds).", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("screen_tap_xy", "Tap Coordinates", "Taps normalized (0..1) x,y coordinates on ANY app including canvas UIs.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("screen_long_press", "Long Press", "Long-presses normalized (0..1) x,y coordinates on ANY app.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("screen_open_notifications", "Open Notifications", "Pulls down Android notification shade.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("screen_open_quick_settings", "Open Quick Settings", "Pulls down Android Quick Settings panel.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("screen_recents", "Open Recent Apps", "Shows Android recent apps switcher.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("phone_task", "Autonomous Phone Controller", "Controls EVERY installed app step-by-step (Instagram, shopping, settings, payment navigation, etc.).", ToolRisk.MEDIUM, DeviceSupportLevel.DIRECT),
+        ToolDefinition("make_call", "Make Phone Call", "Calls a contact by name or number directly via CALL_PHONE.", ToolRisk.MEDIUM, DeviceSupportLevel.DIRECT),
         ToolDefinition("screen_back", "Go Back", "Presses system Back via Accessibility.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
         ToolDefinition("screen_home", "Go Home", "Returns to Android Home via Accessibility.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
         ToolDefinition("see_screen", "See Live Screen", "Captures screen & analyzes with Gemini Vision.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
@@ -124,6 +133,16 @@ object AnshToolRegistry {
         ToolDefinition("volume_set", "Set Volume %", "Sets exact phone media volume percentage (0–100%).", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
         ToolDefinition("brightness_auto", "Auto Brightness", "Enables adaptive screen brightness (needs WRITE_SETTINGS).", ToolRisk.MEDIUM, DeviceSupportLevel.CONFIRM),
         ToolDefinition("daily_briefing", "Daily Briefing", "Builds today's real briefing from tasks, reminders, calendar & weather.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("whatsapp_message", "WhatsApp Message", "Replies via unread notification or opens/sends a WhatsApp message to a contact.", ToolRisk.MEDIUM, DeviceSupportLevel.CONFIRM),
+        ToolDefinition("pc_status", "PC Status", "Checks paired Windows PC online state, RAM, battery & active window.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_open_app", "PC Open App", "Opens an allowlisted app on your paired Windows PC.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_open_url", "PC Open URL", "Opens an http/https URL on your paired Windows PC browser.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_volume", "PC Volume", "Controls paired Windows PC volume (up/down/mute/set %).", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_media", "PC Media", "Play/Pause, Next, Previous, or Stop media on your Windows PC.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_screenshot", "PC Screen Vision", "Captures your paired Windows PC screen & explains it with Gemini Vision.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_type", "PC Type Text", "Pastes Unicode text into the active window on your Windows PC.", ToolRisk.MEDIUM, DeviceSupportLevel.CONFIRM),
+        ToolDefinition("pc_key", "PC Shortcut Key", "Sends an allowlisted key/shortcut (Enter, Alt+Tab, Win+D, etc.) to your PC.", ToolRisk.LOW, DeviceSupportLevel.DIRECT),
+        ToolDefinition("pc_power", "PC Power Action", "Lock, Sleep, Restart, or Shutdown your paired Windows PC.", ToolRisk.HIGH, DeviceSupportLevel.CONFIRM),
         ToolDefinition("open_wifi_settings", "Wi-Fi Panel", "Opens Android Wi-Fi settings panel (OS blocks silent toggle).", ToolRisk.LOW, DeviceSupportLevel.SETTINGS),
         ToolDefinition("open_bluetooth_settings", "Bluetooth Settings", "Opens Android Bluetooth settings.", ToolRisk.LOW, DeviceSupportLevel.SETTINGS),
         ToolDefinition("lock_screen", "Lock Screen", "Locks screen via Accessibility (requires confirmation).", ToolRisk.HIGH, DeviceSupportLevel.CONFIRM, requiresBiometric = false),
@@ -142,11 +161,12 @@ object AnshToolRegistry {
         minute: Int = 0,
     ): ToolResult = withContext(Dispatchers.IO) {
         val timeoutMs = when (toolId) {
-            "see_screen" -> 18_000L
+            "phone_task" -> 55_000L
+            "see_screen", "pc_screenshot" -> 18_000L
             "summarize_url" -> 16_000L
-            "daily_briefing" -> 15_000L
+            "daily_briefing", "whatsapp_message", "make_call" -> 15_000L
             "youtube_play" -> 13_000L
-            else -> 8_500L
+            else -> 10_000L
         }
         val result = withTimeoutOrNull(timeoutMs) {
             when (toolId) {
@@ -332,6 +352,46 @@ object AnshToolRegistry {
                     val obj = runCatching { JSONObject(raw) }.getOrNull()
                     ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Scrolled $dir." })
                 }
+                "screen_swipe" -> {
+                    val dir = query.trim().lowercase().ifBlank { "up" }
+                    val raw = AnshNativeFacade.swipeScreenByDirection(context, dir)
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Swiped $dir." })
+                }
+                "screen_tap_xy" -> {
+                    val coords = query.split(",", " ").mapNotNull { it.trim().toFloatOrNull() }
+                    val nx = coords.getOrNull(0) ?: 0.5f
+                    val ny = coords.getOrNull(1) ?: 0.5f
+                    val raw = AnshNativeFacade.tapNormalizedScreen(context, nx, ny, longPress = false)
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Tapped." })
+                }
+                "screen_long_press" -> {
+                    val coords = query.split(",", " ").mapNotNull { it.trim().toFloatOrNull() }
+                    val nx = coords.getOrNull(0) ?: 0.5f
+                    val ny = coords.getOrNull(1) ?: 0.5f
+                    val raw = AnshNativeFacade.tapNormalizedScreen(context, nx, ny, longPress = true)
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Long-pressed." })
+                }
+                "screen_open_notifications" -> {
+                    val obj = runCatching { JSONObject(AnshNativeFacade.runGlobalActionFast(context, "notifications")) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Notifications opened." })
+                }
+                "screen_open_quick_settings" -> {
+                    val obj = runCatching { JSONObject(AnshNativeFacade.runGlobalActionFast(context, "quick_settings")) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Quick Settings opened." })
+                }
+                "screen_recents" -> {
+                    val obj = runCatching { JSONObject(AnshNativeFacade.runGlobalActionFast(context, "recents")) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Recents opened." })
+                }
+                "make_call" -> {
+                    val raw = AnshNativeFacade.makeCallQuickJson(activity, context, query.ifBlank { app })
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    ToolResult(obj?.optBoolean("ok", false) ?: false, obj?.optString("summary").orEmpty().ifBlank { "Call action finished." })
+                }
+                "phone_task" -> PhoneTaskRunner.run(context, query.ifBlank { app })
                 "screen_back" -> {
                     val raw = AnshNativeFacade.navigateGlobal("back")
                     val obj = runCatching { JSONObject(raw) }.getOrNull()
@@ -369,7 +429,12 @@ object AnshToolRegistry {
                         if (treeHint.isNotBlank()) {
                             ToolResult(true, "Screenshot unavailable right now, par screen pe ye dikh raha hai:\n$treeHint")
                         } else {
-                            ToolResult(false, "Screen dekhne ke liye Settings → Accessibility → ANSH on karo (ya Screen Share chalu karo).")
+                            val health = runCatching { JSONObject(AnshNativeFacade.getAccessibilityHealthJson(context)) }.getOrNull()
+                            ToolResult(
+                                false,
+                                health?.optString("summary")?.takeIf { it.isNotBlank() }
+                                    ?: "Screen dekhne ke liye Settings → Accessibility → ANSH on karo (ya Screen Share chalu karo).",
+                            )
                         }
                     } else {
                         try {
@@ -454,7 +519,7 @@ object AnshToolRegistry {
                     ToolResult(ok, if (ok) "Media volume ~$pct% set kar diya ($targetIdx/$maxVol)." else "Volume change nahi hua.")
                 }
                 "brightness_auto" -> {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+                    if (!Settings.System.canWrite(context)) {
                         startSafe(context, Intent(Settings.ACTION_DISPLAY_SETTINGS))
                         ToolResult(false, "Auto-brightness ke liye Modify System Settings allow karo. Display settings khol diya.")
                     } else {
@@ -489,6 +554,85 @@ object AnshToolRegistry {
                     ).getOrElse { res.text }
                     ToolResult(true, aiText)
                 }
+                "whatsapp_message" -> {
+                    val parts = query.split("||", limit = 2)
+                    val recipient = parts.getOrNull(0)?.trim().orEmpty()
+                    val msgText = parts.getOrNull(1)?.trim().orEmpty()
+                    val raw = AnshNativeFacade.sendWhatsAppQuickJson(activity, context, recipient, msgText)
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    ToolResult(
+                        ok = obj?.optBoolean("ok", false) ?: false,
+                        summary = obj?.optString("summary")?.takeIf { it.isNotBlank() } ?: "WhatsApp action finished.",
+                    )
+                }
+                "pc_status" -> {
+                    val st = PcCompanionClient.fetchStatus(context)
+                    if (!st.online) {
+                        ToolResult(false, st.error ?: "PC offline hai. Windows par start-pc-companion.bat chalao.")
+                    } else {
+                        val bat = if (st.batteryPct >= 0) " · Battery ${st.batteryPct}%${if (st.charging) " (charging)" else ""}" else ""
+                        val win = if (st.activeWindow.isNotBlank()) "\nActive window: ${st.activeWindow}" else ""
+                        ToolResult(
+                            true,
+                            "${st.host} ONLINE (${st.os}) · RAM ${st.ramFreeGb}/${st.ramTotalGb} GB free$bat$win",
+                        )
+                    }
+                }
+                "pc_open_app" -> {
+                    val target = query.ifBlank { app }.trim().lowercase()
+                    val r = PcCompanionClient.openApp(context, target)
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_open_url" -> {
+                    val target = query.ifBlank { app }.trim()
+                    val r = PcCompanionClient.openUrl(context, target)
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_volume" -> {
+                    val act = query.trim().lowercase().ifBlank { if (value > 0) "set" else "up" }
+                    val r = PcCompanionClient.volume(context, act, value)
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_media" -> {
+                    val r = PcCompanionClient.media(context, query.ifBlank { "play_pause" })
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_key" -> {
+                    val r = PcCompanionClient.pressKey(context, query.ifBlank { "enter" })
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_type" -> {
+                    val r = PcCompanionClient.typeText(context, query)
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_power" -> {
+                    val r = PcCompanionClient.power(context, query.ifBlank { "lock" })
+                    ToolResult(r.ok, r.summary)
+                }
+                "pc_screenshot" -> {
+                    val imgRes = PcCompanionClient.captureScreen(context)
+                    imgRes.fold(
+                        onSuccess = { jpeg ->
+                            val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                                ?: return@fold ToolResult(false, "PC screenshot decode failed.")
+                            try {
+                                val key = SecretKeyRepository(context).readForRequest("geminiKey")
+                                val analysis = VisionAnalyzer.analyzeImage(
+                                    bitmap = bmp,
+                                    question = query.ifBlank { "Describe clearly in Hinglish what is currently open on this Windows PC screen." },
+                                    geminiApiKey = key,
+                                )
+                                val reply = analysis.explanation.ifBlank { analysis.ocrText.ifBlank { "PC screen captured." } }
+                                ToolResult(analysis.error == null || reply.isNotBlank(), reply)
+                            } finally {
+                                if (!bmp.isRecycled) bmp.recycle()
+                            }
+                        },
+                        onFailure = { err ->
+                            ToolResult(false, err.message ?: "PC screen capture failed.")
+                        },
+                    )
+                }
                 "raw_biometrics" -> ToolResult(false, "Android does not permit apps to read raw fingerprint data.")
                 "silent_bg_camera" -> ToolResult(false, "ANSH requires explicit user activation for camera access.")
                 "open_app" -> {
@@ -510,7 +654,25 @@ object AnshToolRegistry {
                         ToolResult(false, "'$target' app phone me nahi mila.")
                     } else {
                         val launched = AnshNativeFacade.launchAppByPackage(context, match.second)
-                        ToolResult(launched, if (launched) "${match.first} khol diya." else "${match.first} open nahi hua.")
+                        if (launched && AnshNativeFacade.isAccessibilityEnabled(context)) {
+                            kotlinx.coroutines.delay(700L)
+                            val labels = runCatching {
+                                val obj = JSONObject(AnshNativeFacade.readAccessibleScreenSummary(20))
+                                val arr = obj.optJSONArray("items")
+                                buildList {
+                                    if (arr != null) {
+                                        for (i in 0 until arr.length()) {
+                                            val lbl = arr.optJSONObject(i)?.optString("label").orEmpty().trim()
+                                            if (lbl.isNotBlank()) add(lbl)
+                                        }
+                                    }
+                                }.distinct().take(12)
+                            }.getOrDefault(emptyList())
+                            val extra = if (labels.isEmpty()) "" else " Screen buttons visible: ${labels.joinToString(", ")}"
+                            ToolResult(true, "${match.first} khol diya.$extra")
+                        } else {
+                            ToolResult(launched, if (launched) "${match.first} khol diya." else "${match.first} open nahi hua.")
+                        }
                     }
                 }
                 else -> {
@@ -586,7 +748,7 @@ object AnshToolRegistry {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 ?: return ToolResult(false, "Audio service unavailable.")
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            if (toolId == "ringer_silent" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm?.isNotificationPolicyAccessGranted != true) {
+            if (toolId == "ringer_silent" && nm?.isNotificationPolicyAccessGranted != true) {
                 startSafe(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                 return ToolResult(false, "Silent mode ke liye Do Not Disturb access allow karo.")
             }
@@ -601,7 +763,7 @@ object AnshToolRegistry {
         "dnd_on", "dnd_off" -> {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return ToolResult(false, "Notification service unavailable.")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !nm.isNotificationPolicyAccessGranted) {
+            if (!nm.isNotificationPolicyAccessGranted) {
                 startSafe(context, Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                 return ToolResult(false, "DND ke liye Notification Policy access allow karo.")
             }
@@ -610,7 +772,7 @@ object AnshToolRegistry {
             ToolResult(ok, if (ok) "Do Not Disturb ${if (toolId == "dnd_on") "ON" else "OFF"} kar diya." else "DND change nahi hua.")
         }
         "brightness" -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
+            if (!Settings.System.canWrite(context)) {
                 startSafe(context, Intent(Settings.ACTION_DISPLAY_SETTINGS))
                 return ToolResult(false, "Brightness ke liye Modify System Settings allow karo.")
             }

@@ -31,6 +31,8 @@ internal object TvFrame {
     /** One flat colour: nothing on screen yet (an app loading). */
     fun blank(thumb: IntArray): Boolean {
         val g = signature(thumb).map { it.toInt() and 0xFF }
-        return g.isNotEmpty() && (g.maxOrNull()!! - g.minOrNull()!!) <= 6
+        val max = g.maxOrNull() ?: return false
+        val min = g.minOrNull() ?: return false
+        return (max - min) <= 6
     }
 }

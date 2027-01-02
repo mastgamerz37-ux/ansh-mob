@@ -560,7 +560,10 @@ object Decisions {
         }
         val (next, why) = DecisionCore.answerState(d, answer, now)
         val moved = when (next) {
-            "answered" -> dao.pick(d.id, DecisionCore.picked(d, answer)!!, by, now)
+            "answered" -> {
+                val picked = DecisionCore.picked(d, answer) ?: return JSONObject().put("ok", false).put("error", "invalid_answer").put("summary", "That choice isn't available.")
+                dao.pick(d.id, picked, by, now)
+            }
             "declined" -> dao.answer(d.id, "declined", by, now)
             else -> 0
         }

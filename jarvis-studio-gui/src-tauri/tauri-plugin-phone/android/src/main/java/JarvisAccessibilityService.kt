@@ -60,6 +60,9 @@ class JarvisAccessibilityService : AccessibilityService() {
         private const val GESTURE_CALLBACK_TIMEOUT_MS = 5_000L
 
         val stopTapSeq = AtomicInteger(0)
+        @Volatile var connectedAtMs: Long = 0L
+        @Volatile var lastDisconnectReason: String = ""
+        val eventsSeen = AtomicLong(0L)
     }
 
     data class NodeRef(
@@ -123,10 +126,13 @@ class JarvisAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        connectedAtMs = SystemClock.elapsedRealtime()
+        lastDisconnectReason = ""
         markScreenChanged()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        lastDisconnectReason = "Android unbound the service (toggle OFF→ON or allow restricted settings)."
         DemoRecorder.cancel()
         cancelAllActions()
         hideStopOverlay()
@@ -136,6 +142,9 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (lastDisconnectReason.isBlank()) {
+            lastDisconnectReason = "Service destroyed by system/battery optimizer."
+        }
         cancelAllActions()
         hideStopOverlay()
         DynamicIslandOverlay.onServiceStopped()
@@ -145,8 +154,11 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        markScreenChanged()
-        if (DemoRecorder.active) DemoRecorder.onEvent(this, event)
+        runCatching {
+            eventsSeen.incrementAndGet()
+            markScreenChanged()
+            if (DemoRecorder.active) DemoRecorder.onEvent(this, event)
+        }
     }
 
     override fun onInterrupt() {
@@ -363,7 +375,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     /** Instant click returning immediately after ACTION_CLICK or 45 ms gesture (no 1.8 s quiescence wait). */
     fun tapFast(receipt: TargetReceipt, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolveFast(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         var node: AccessibilityNodeInfo? = resolved.node.handle
         var accepted = false
         while (node != null) {
@@ -401,7 +413,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     /** Instant text set returning immediately (no 1.8 s quiescence wait). */
     fun setTextFast(receipt: TargetReceipt, text: String, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolveFast(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         if (!resolved.node.editable || resolved.node.password) {
             return done(ActionReceipt(false, "Target is not a non-password editable field.", "policy_blocked", screenGeneration.get()))
         }
@@ -419,7 +431,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             return done(ActionReceipt(false, "Keyboard Enter requires Android 11+.", "unsupported", screenGeneration.get()))
         }
         val (resolved, error) = resolveFast(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         val node = resolved.node.handle
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val ok = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -462,10 +474,117 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Instant global Back / Home / Quick Settings without 1.8 s quiescence wait. */
+    /** Instant global Back / Home / Quick Settings / Notifications / Recents without 1.8 s quiescence wait. */
     fun goGlobalFast(action: Int, label: String, done: (ActionReceipt) -> Unit) {
         val ok = performGlobalAction(action)
         done(ActionReceipt(ok, if (ok) label else "Android rejected $label.", if (ok) "ok" else "action_failed", screenGeneration.get()))
+    }
+
+    /** Instant coordinate tap at normalized screen coordinates (0f..1f) — works even in custom/canvas apps. */
+    fun tapNormalizedFast(nx: Float, ny: Float, done: (ActionReceipt) -> Unit) {
+        val dm = resources.displayMetrics
+        val x = (nx.coerceIn(0.02f, 0.98f) * dm.widthPixels).toInt()
+        val y = (ny.coerceIn(0.02f, 0.98f) * dm.heightPixels).toInt()
+        onStopOverlay(x, y)?.let { done(it); return }
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
+            .build()
+        val once = AtomicBoolean(false)
+        val ok = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (once.compareAndSet(false, true)) {
+                        done(ActionReceipt(true, "Tapped ($x, $y).", "ok", screenGeneration.get()))
+                    }
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (once.compareAndSet(false, true)) {
+                        done(ActionReceipt(false, "Tap cancelled by system.", "cancelled", screenGeneration.get()))
+                    }
+                }
+            },
+            handler,
+        )
+        if (!ok && once.compareAndSet(false, true)) {
+            done(ActionReceipt(false, "Android rejected tap gesture.", "action_failed", screenGeneration.get()))
+        }
+    }
+
+    /** Instant long-press at normalized coordinates (0f..1f). */
+    fun longPressNormalizedFast(nx: Float, ny: Float, done: (ActionReceipt) -> Unit) {
+        val dm = resources.displayMetrics
+        val x = (nx.coerceIn(0.02f, 0.98f) * dm.widthPixels).toInt()
+        val y = (ny.coerceIn(0.02f, 0.98f) * dm.heightPixels).toInt()
+        onStopOverlay(x, y)?.let { done(it); return }
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 650))
+            .build()
+        val once = AtomicBoolean(false)
+        val ok = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (once.compareAndSet(false, true)) {
+                        done(ActionReceipt(true, "Long-pressed ($x, $y).", "ok", screenGeneration.get()))
+                    }
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (once.compareAndSet(false, true)) {
+                        done(ActionReceipt(false, "Long-press cancelled.", "cancelled", screenGeneration.get()))
+                    }
+                }
+            },
+            handler,
+        )
+        if (!ok && once.compareAndSet(false, true)) {
+            done(ActionReceipt(false, "Android rejected long-press gesture.", "action_failed", screenGeneration.get()))
+        }
+    }
+
+    /** Instant directional/custom swipe (Reels, Shorts, Stories, carousels, scrolling). */
+    fun swipeNormalizedFast(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 260L,
+        done: (ActionReceipt) -> Unit,
+    ) {
+        val dm = resources.displayMetrics
+        val sx = (x1.coerceIn(0.03f, 0.97f) * dm.widthPixels)
+        val sy = (y1.coerceIn(0.03f, 0.97f) * dm.heightPixels)
+        val ex = (x2.coerceIn(0.03f, 0.97f) * dm.widthPixels)
+        val ey = (y2.coerceIn(0.03f, 0.97f) * dm.heightPixels)
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(120L, 900L)))
+            .build()
+        val once = AtomicBoolean(false)
+        val ok = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    if (once.compareAndSet(false, true)) {
+                        done(ActionReceipt(true, "Swiped.", "ok", screenGeneration.get()))
+                    }
+                }
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    if (once.compareAndSet(false, true)) {
+                        done(ActionReceipt(false, "Swipe cancelled.", "cancelled", screenGeneration.get()))
+                    }
+                }
+            },
+            handler,
+        )
+        if (!ok && once.compareAndSet(false, true)) {
+            done(ActionReceipt(false, "Android rejected swipe gesture.", "action_failed", screenGeneration.get()))
+        }
     }
 
     /** What [coveredScreen] read: the app's package, and its visible words, one per line. */
@@ -623,7 +742,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun tapIndex(receipt: TargetReceipt, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolve(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         var node: AccessibilityNodeInfo? = resolved.node.handle
         var accepted = false
         while (node != null) {
@@ -643,7 +762,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun longPressIndex(receipt: TargetReceipt, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolve(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         var node: AccessibilityNodeInfo? = resolved.node.handle
         while (node != null) {
             if (node.isLongClickable && node.isEnabled && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
@@ -659,7 +778,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun doubleTapIndex(receipt: TargetReceipt, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolve(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         val b = resolved.node.bounds
         if (b.width() <= 0 || b.height() <= 0) return done(ActionReceipt(false, "Target has no bounds."))
         val path = Path().apply { moveTo(b.centerX().toFloat(), b.centerY().toFloat()) }
@@ -672,7 +791,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun setTextIndex(receipt: TargetReceipt, text: String, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolve(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         if (!resolved.node.editable || resolved.node.password) {
             return done(ActionReceipt(false, "Target is not a non-password editable field.", "policy_blocked", screenGeneration.get()))
         }
@@ -688,7 +807,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun typeFocused(receipt: TargetReceipt, text: String, done: (ActionReceipt) -> Unit) {
         val (resolved, error) = resolve(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         val focused = resolved.node.handle
         if (!resolved.node.focused || !resolved.node.editable || resolved.node.password) {
             return done(ActionReceipt(false, "The observed field is no longer a safe focused input.", "stale_observation", screenGeneration.get()))
@@ -709,7 +828,7 @@ class JarvisAccessibilityService : AccessibilityService() {
             return done(ActionReceipt(false, "This Android version can't press the keyboard's Enter key.", "unsupported", screenGeneration.get()))
         }
         val (resolved, error) = resolve(receipt)
-        if (resolved == null) return done(error!!)
+        if (resolved == null) return done(error ?: ActionReceipt(false, "Target is no longer on screen.", "stale_observation", screenGeneration.get()))
         if (!resolved.node.editable || resolved.node.password) {
             return done(ActionReceipt(false, "Target is not a non-password text field.", "policy_blocked", screenGeneration.get()))
         }

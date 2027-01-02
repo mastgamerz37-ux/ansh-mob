@@ -120,6 +120,17 @@ class NativeMainActivity : FragmentActivity() {
         viewModel.refreshSystemState(this)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ) {
+        @Suppress("DEPRECATION")
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        viewModel.refreshSystemState(this)
+    }
+
     override fun onStop() {
         super.onStop()
         AssistInbox.shown = false

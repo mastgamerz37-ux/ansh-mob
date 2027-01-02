@@ -25,10 +25,20 @@ import androidx.core.content.ContextCompat
 import com.ansh.ai.NativeMainActivity
 import com.ansh.ai.R
 import com.ansh.ai.data.models.ScreenShareState
+import com.ansh.ai.platform.voice.AnshVoiceHub
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Explicit, user-consented MediaProjection screen-sharing foreground service.
@@ -44,6 +54,8 @@ class ScreenShareService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val streamScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var streamJob: Job? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -110,8 +122,60 @@ class ScreenShareService : Service() {
                 error = null,
             )
         }
+        startLiveVisionLoop()
         return START_NOT_STICKY
     }
+
+    /**
+     * Streams throttled downscaled JPEG frames (~0.7 FPS) directly into the active Gemini Live
+     * voice session whenever Live Voice is connected — zero frames are uploaded while idle.
+     */
+    private fun startLiveVisionLoop() {
+        streamJob?.cancel()
+        streamJob = streamScope.launch {
+            while (isActive && instance != null) {
+                if (AnshVoiceHub.isLiveReady()) {
+                    val bmp = captureSingleFrame()
+                    if (bmp != null) {
+                        val jpeg = try {
+                            encodeForLive(bmp, maxDim = 640, quality = 60)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                        if (jpeg != null && AnshVoiceHub.sendRealtimeImageFrame(jpeg)) {
+                            AnshVoiceHub.setScreenStreaming(true)
+                        }
+                    }
+                    delay(1_400L)
+                } else {
+                    AnshVoiceHub.setScreenStreaming(false)
+                    delay(600L)
+                }
+            }
+            AnshVoiceHub.setScreenStreaming(false)
+        }
+    }
+
+    private fun encodeForLive(source: Bitmap, maxDim: Int, quality: Int): ByteArray? = runCatching {
+        val longest = maxOf(source.width, source.height).coerceAtLeast(1)
+        val scaled = if (longest > maxDim) {
+            val scale = maxDim.toFloat() / longest.toFloat()
+            Bitmap.createScaledBitmap(
+                source,
+                (source.width * scale).toInt().coerceAtLeast(1),
+                (source.height * scale).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else source
+        try {
+            ByteArrayOutputStream().use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                out.toByteArray()
+            }
+        } finally {
+            if (scaled !== source && !scaled.isRecycled) scaled.recycle()
+        }
+    }.getOrNull()
 
     /** Captures a single downscaled bitmap from the live shared surface on user demand. */
     fun captureSingleFrame(): Bitmap? {
@@ -197,6 +261,9 @@ class ScreenShareService : Service() {
     }
 
     private fun stopCapture() {
+        streamJob?.cancel()
+        streamJob = null
+        AnshVoiceHub.setScreenStreaming(false)
         instance = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
@@ -210,6 +277,7 @@ class ScreenShareService : Service() {
 
     override fun onDestroy() {
         stopCapture()
+        streamScope.cancel()
         super.onDestroy()
     }
 

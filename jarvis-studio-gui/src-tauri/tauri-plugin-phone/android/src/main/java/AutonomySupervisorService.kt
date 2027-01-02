@@ -253,7 +253,7 @@ class AutonomySupervisorService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_pause)
-            .setContentTitle("JARVIS is controlling this phone")
+            .setContentTitle("ANSH is controlling this phone")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -270,7 +270,7 @@ class AutonomySupervisorService : Service() {
             manager.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "JARVIS autonomous tasks",
+                    "ANSH autonomous tasks",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply { description = "Progress with persistent Pause and Stop controls." },
             )

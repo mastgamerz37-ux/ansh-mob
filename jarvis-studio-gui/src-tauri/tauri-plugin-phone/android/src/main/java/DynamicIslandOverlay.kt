@@ -235,7 +235,7 @@ internal object DynamicIslandOverlay {
         val a11y = JarvisAccessibilityService.instance
         val useA11y = a11y != null
         val hostCtx: Context = when {
-            useA11y -> a11y!!
+            a11y != null -> a11y
             canUseAppOverlay(ctx) -> ctx
             else -> return
         }

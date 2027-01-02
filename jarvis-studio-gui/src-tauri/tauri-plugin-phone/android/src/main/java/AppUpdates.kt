@@ -257,7 +257,7 @@ internal object AppUpdates {
         require(!release.optBoolean("legacy") && !release.optBoolean("incompatible")) { "This release cannot be installed on this device." }
         if (s.optString("phase") in setOf("downloading", "ready", "awaiting_confirmation", "installing")) return
         val asset = release.getJSONObject("asset")
-        clearDownload(ctx, s); file(ctx).parentFile!!.mkdirs()
+        clearDownload(ctx, s); file(ctx).parentFile?.mkdirs()
         val request = DownloadManager.Request(Uri.parse(asset.getString("url")))
             .setTitle("ANSH ${release.getString("versionName")}").setDescription("Downloading app update")
             .setDestinationUri(Uri.fromFile(file(ctx))).setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
@@ -366,7 +366,7 @@ internal object AppUpdates {
         val pi = PendingIntent.getActivity(ctx, NOTIFICATION, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         try {
             nm.notify(NOTIFICATION, NotificationCompat.Builder(ctx, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("JARVIS update").setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentTitle("ANSH update").setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setContentIntent(pi).setAutoCancel(true).setOnlyAlertOnce(true).build())
             prefs(ctx).edit().putString("notified", token).commit()
         } catch (_: SecurityException) { /* The foreground popup works without notification permission. */ }

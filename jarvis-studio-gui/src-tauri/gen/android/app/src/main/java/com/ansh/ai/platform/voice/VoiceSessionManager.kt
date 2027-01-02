@@ -111,6 +111,7 @@ class VoiceSessionManager(
     @Volatile private var activeModelIndex: Int = 0
     @Volatile private var useMinimalSetup: Boolean = false
     @Volatile private var pendingPromptText: String? = null
+    @Volatile private var pendingPromptImage: ByteArray? = null
     @Volatile private var streamMicWhenReady: Boolean = true
     @Volatile private var activeLanguage: SpeechLanguage = SpeechLanguage.HINGLISH
     @Volatile private var sessionOpenMs: Long = 0L
@@ -175,6 +176,60 @@ class VoiceSessionManager(
         }
     }
 
+    fun isLiveReady(): Boolean = activeWs != null && setupComplete.get() && !userStopped.get()
+
+    /**
+     * Streams a downscaled JPEG frame (camera or screen share) directly into the single active
+     * Gemini Live WebSocket so ANSH sees what the user sees with zero extra REST round-trip.
+     */
+    fun sendRealtimeImageFrame(jpegBytes: ByteArray): Boolean {
+        if (jpegBytes.isEmpty() || jpegBytes.size > 450_000) return false
+        val ws = activeWs ?: return false
+        if (!setupComplete.get() || userStopped.get()) return false
+        if (ws.queueSize() > 1_500_000L) return false
+        val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val packet = JSONObject()
+            .put(
+                "realtimeInput",
+                JSONObject().put(
+                    "mediaChunks",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("mimeType", "image/jpeg")
+                            .put("data", b64),
+                    ),
+                ),
+            )
+            .toString()
+        return runCatching { ws.send(packet) }.getOrDefault(false)
+    }
+
+    /** Sends an image snapshot + prompt into the single Gemini Live voice session (never spawns a second voice). */
+    fun sendPromptWithImage(prompt: String, jpegBytes: ByteArray, language: SpeechLanguage, streamMic: Boolean = true) {
+        val clean = prompt.trim()
+        val existing = activeWs
+        if (existing != null && setupComplete.get() && !userStopped.get()) {
+            streamMicWhenReady = streamMic
+            if (streamMic && !captureEngine.isRunning()) {
+                startMicCapture(sessionSeq.get(), existing)
+            }
+            if (!sendRealtimeImageFrame(jpegBytes)) {
+                _snapshot.update { it.copy(errorMessage = "Camera image too large or connection busy — please retry.") }
+                return
+            }
+            responseEngine.markTurnStart()
+            _snapshot.update { it.copy(state = VoiceState.GENERATING_AUDIO, errorMessage = null, statusDetail = "Looking & speaking...") }
+            sendClientText(existing, clean.ifBlank { "Describe what you see right now warmly and naturally in Hinglish." })
+        } else {
+            pendingPromptImage = jpegBytes
+            startLiveSession(
+                language = language,
+                streamMic = streamMic,
+                initialPrompt = clean.ifBlank { "Describe what you see right now warmly and naturally in Hinglish." },
+            )
+        }
+    }
+
     fun speakViaLive(text: String, language: SpeechLanguage) {
         val clean = text.trim()
         if (clean.isEmpty()) return
@@ -212,6 +267,7 @@ class VoiceSessionManager(
         setupWatchdogJob = null
         setupComplete.set(false)
         pendingPromptText = null
+        pendingPromptImage = null
         activeWs?.let { ws ->
             activeWs = null
             runCatching { ws.close(1000, "user_stop") }
@@ -444,6 +500,13 @@ class VoiceSessionManager(
                     metrics = it.metrics.copy(sttMs = connectMs),
                 )
             }
+            pendingPromptImage?.let { img ->
+                pendingPromptImage = null
+                if (!sendRealtimeImageFrame(img)) {
+                    pendingPromptText = null
+                    _snapshot.update { it.copy(errorMessage = "Camera image failed to send — try snapping again.") }
+                }
+            }
             pendingPromptText?.let { prompt ->
                 pendingPromptText = null
                 responseEngine.markTurnStart()
@@ -465,11 +528,31 @@ class VoiceSessionManager(
                     val name = fc.optString("name")
                     val args = fc.optJSONObject("args") ?: JSONObject()
                     onOverlayUpdate?.invoke(true, true, true, "working", "ANSH · Working", name.replace('_', ' '))
+                    val packedQuery = if (name == "whatsapp_message") {
+                        val rawQ = args.optString("query", "")
+                        if (rawQ.contains("||")) rawQ else {
+                            val to = args.optString("recipient", args.optString("to", rawQ)).trim()
+                            val msgText = args.optString("message", args.optString("text", "")).trim()
+                            "$to||$msgText"
+                        }
+                    } else if (name == "pc_open_app") {
+                        args.optString("query", args.optString("app", ""))
+                    } else if (name == "pc_open_url") {
+                        args.optString("query", args.optString("url", ""))
+                    } else if (name == "pc_type") {
+                        args.optString("query", args.optString("text", ""))
+                    } else if (name == "pc_key") {
+                        args.optString("query", args.optString("key", ""))
+                    } else if (name == "pc_media" || name == "pc_power" || name == "pc_volume") {
+                        args.optString("query", args.optString("action", ""))
+                    } else {
+                        args.optString("query", args.optString("app", ""))
+                    }
                     val (ok, summary) = runCatching {
                         handler(
                             name,
                             args.optInt("value", args.optInt("minutes", 0)),
-                            args.optString("query", args.optString("app", "")),
+                            packedQuery,
                             args.optInt("hour", -1),
                             args.optInt("minute", 0),
                         )
@@ -733,6 +816,14 @@ class VoiceSessionManager(
         decl("screen_tap", "Tap ANY visible button or element on screen by label (e.g. Like, Share, Comment, Subscribe, Search, Skip, Send).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
         decl("screen_type", "Type text into the open search/input box on screen and press Enter/Search.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
         decl("screen_scroll", "Scroll the active screen down or up.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("screen_swipe", "Swipe on ANY app screen (up, down, left, right — great for Instagram Reels, YouTube Shorts, Stories, carousels).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("screen_tap_xy", "Tap normalized screen coordinates (query format '0.5,0.7') on ANY app including canvas/custom UI.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("screen_long_press", "Long-press normalized coordinates (query format '0.5,0.7') on ANY app.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("screen_open_notifications", "Open the Android notification shade.")
+        decl("screen_open_quick_settings", "Open Android Quick Settings panel.")
+        decl("screen_recents", "Open Android recent apps switcher.")
+        decl("make_call", "Place a direct phone call to a contact name or phone number.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("phone_task", "Autonomously operate EVERY installed Android app step-by-step (Instagram, WhatsApp, Chrome, Amazon, Flipkart, Settings, payment apps navigation, etc.). Use whenever the user asks to DO something inside ANY app instead of only opening it.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
         decl("screen_back", "Press Android system Back button.")
         decl("screen_home", "Go to Android Home screen.")
         decl("see_screen", "Capture and visually analyze what is currently on the phone screen like Gemini.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))))
@@ -744,6 +835,25 @@ class VoiceSessionManager(
         decl("volume_set", "Set exact phone media volume percentage (0-100).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("value", JSONObject().put("type", "INTEGER"))).put("required", JSONArray().put("value")))
         decl("brightness_auto", "Enable adaptive auto-brightness (or open Display settings if blocked).")
         decl("daily_briefing", "Build today's real daily briefing with tasks, reminders, calendar, weather & updates.")
+        decl(
+            "whatsapp_message",
+            "Draft or send a WhatsApp message to a contact by name or phone number (uses notification reply if unread, else opens WhatsApp chat; confirm with user before sending sensitive messages).",
+            JSONObject().put("type", "OBJECT").put(
+                "properties",
+                JSONObject()
+                    .put("recipient", JSONObject().put("type", "STRING").put("description", "Contact name or phone number"))
+                    .put("message", JSONObject().put("type", "STRING").put("description", "Message text to send")),
+            ).put("required", JSONArray().put("recipient").put("message")),
+        )
+        decl("pc_status", "Check paired Windows PC online status, hostname, OS, RAM, battery and active window.")
+        decl("pc_open_app", "Open an allowlisted app on the paired Windows PC (chrome, edge, vscode, notepad, explorer, calc, taskmgr, settings, spotify, discord, whatsapp, paint, cmd, powershell).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("pc_open_url", "Open a website URL or YouTube search on the paired Windows PC browser.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("pc_volume", "Control paired Windows PC volume (action in query: up, down, mute, set; value 0-100 for set).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING")).put("value", JSONObject().put("type", "INTEGER"))).put("required", JSONArray().put("query")))
+        decl("pc_media", "Control media playback on paired Windows PC (play_pause, next, previous, stop).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("pc_screenshot", "Capture the paired Windows PC screen and describe what is currently open on the PC.")
+        decl("pc_type", "Type text into the currently focused window on the paired Windows PC.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("pc_key", "Press an allowlisted shortcut/key on the paired Windows PC (enter, space, escape, tab, alt_tab, ctrl_w, ctrl_t, win_d, f5, f11, arrow_up/down/left/right).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
+        decl("pc_power", "Run a power action on the paired Windows PC (lock, sleep, restart, shutdown). Always ask confirmation before restart or shutdown.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("query", JSONObject().put("type", "STRING"))).put("required", JSONArray().put("query")))
         decl("set_timer", "Start a countdown timer for N minutes.", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("value", JSONObject().put("type", "INTEGER"))).put("required", JSONArray().put("value")))
         decl("set_alarm", "Set an alarm for 24-hour hour (0-23) and minute (0-59).", JSONObject().put("type", "OBJECT").put("properties", JSONObject().put("hour", JSONObject().put("type", "INTEGER")).put("minute", JSONObject().put("type", "INTEGER"))).put("required", JSONArray().put("hour")))
     }

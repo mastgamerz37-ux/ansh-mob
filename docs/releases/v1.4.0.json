@@ -1,0 +1,14 @@
+{
+  "versionName": "1.4.0",
+  "title": "ANSH 1.4.0",
+  "features": [
+    { "id": "unified-camera-screen-live-v140", "title": "Unified Gemini Live Camera Vision (~1 FPS) & continuous Screen Share streaming with zero typing or second voice" },
+    { "id": "universal-phone-task-v140", "title": "Universal autonomous phone_task controller across every installed app, direct calling (make_call), swipe/tap_xy/long_press & WhatsApp messaging" },
+    { "id": "windows-pc-companion-v140", "title": "Full Windows PC Companion control deck with PIN pairing, live DPI-aware screen preview, tap-to-click, apps, media, volume, typing & power" }
+  ],
+  "fixes": [
+    { "id": "fix-a11y-stuck-health-v140", "title": "Fixed Accessibility STUCK_ENABLED false-ON reporting with live health checks, exported binding, and 1-tap Toggle/Battery recovery" },
+    { "id": "fix-router-safety-voice-v140", "title": "Fixed router PC/WhatsApp bugs, Camera Live reuse teardown, tap_xy payment safety guard, and Chat/Voice power confirmation" },
+    { "id": "fix-pc-dpi-clipboard-ui-v140", "title": "Fixed PC DPI scaling, NaN mouse coords, clipboard restore, ContentScale.Fit click mapping, off-UI JPEG decode & main-thread pref writes" }
+  ]
+}

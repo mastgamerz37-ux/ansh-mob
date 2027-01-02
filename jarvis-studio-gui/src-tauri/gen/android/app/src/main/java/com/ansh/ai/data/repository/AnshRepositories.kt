@@ -81,13 +81,24 @@ class DeviceStatusRepository(private val context: Context) {
             PackageManager.PERMISSION_GRANTED
         val calendar = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CALENDAR) ==
             PackageManager.PERMISSION_GRANTED
+        val callPhone = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.CALL_PHONE) ==
+            PackageManager.PERMISSION_GRANTED
+        val contacts = ContextCompat.checkSelfPermission(appCtx, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
+        val a11yJson = runCatching { JSONObject(AnshNativeFacade.getAccessibilityHealthJson(appCtx)) }.getOrNull()
+        val a11yState = a11yJson?.optString("state", "OFF") ?: "OFF"
+        val a11yDiag = a11yJson?.optString("summary", "").orEmpty()
         val notifications = AnshNotificationManager.canPost(appCtx)
         val (bioOk, bioStatus) = BiometricHelper.availability(appCtx)
         return PermissionSnapshot(
             microphone = mic,
             camera = camera,
             notifications = notifications,
-            accessibility = AnshNativeFacade.isAccessibilityEnabled(appCtx),
+            accessibility = a11yState == "ACTIVE",
+            accessibilityState = a11yState,
+            accessibilityDiagnostic = a11yDiag,
+            callPhone = callPhone,
+            contacts = contacts,
             overlay = AnshNativeFacade.canDrawOverlays(appCtx),
             notificationListener = AnshNativeFacade.isNotificationAccessEnabled(appCtx),
             calendar = calendar,

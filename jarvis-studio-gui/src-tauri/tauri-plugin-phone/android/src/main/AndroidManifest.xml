@@ -114,7 +114,7 @@
              merger folds this into the app's final manifest. -->
         <service
             android:name="com.jarvis.phone.JarvisAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="ANSH"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>

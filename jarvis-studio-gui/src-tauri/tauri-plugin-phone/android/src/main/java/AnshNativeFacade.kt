@@ -15,8 +15,11 @@ import org.json.JSONObject
  */
 object AnshNativeFacade {
 
+    @Volatile private var cachedAppContext: Context? = null
+
     /** Registers lifecycle observers for overlay dedupe and in-app updates. */
     fun initializeActivity(activity: Activity) {
+        cachedAppContext = activity.applicationContext
         AppFront.initialize(activity)
         AppUpdates.initialize(activity)
     }
@@ -48,15 +51,60 @@ object AnshNativeFacade {
     /** Returns all supported provider credential names allowed by SecureSecretStore. */
     fun supportedSecretNames(): Set<String> = SecureSecretStore.ALLOWED_NAMES
 
-    /** True when the accessibility service is currently bound and alive. */
-    fun isAccessibilityEnabled(context: Context): Boolean {
-        if (JarvisAccessibilityService.instance != null) return true
-        val expected = ComponentName(context, JarvisAccessibilityService::class.java).flattenToString()
-        val enabled = Settings.Secure.getString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        ) ?: return false
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    /** True ONLY when JarvisAccessibilityService is genuinely bound & alive in memory. */
+    fun isAccessibilityEnabled(context: Context): Boolean = JarvisAccessibilityService.instance != null
+
+    /**
+     * Exact Accessibility health diagnostics:
+     * - `ACTIVE`: bound & receiving events right now
+     * - `STUCK_ENABLED`: toggled ON in Android Settings, but system killed/unbound it ("Not working" state!)
+     * - `OFF`: not enabled in Android Settings
+     */
+    fun getAccessibilityHealthJson(context: Context): String {
+        cachedAppContext = context.applicationContext
+        val bound = JarvisAccessibilityService.instance != null
+        val cn = ComponentName(context, JarvisAccessibilityService::class.java)
+        val full = cn.flattenToString()
+        val short = cn.flattenToShortString()
+        val globalEnabled = runCatching {
+            Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
+        }.getOrDefault(false)
+        val listRaw = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        }.getOrNull().orEmpty()
+        val listed = listRaw.split(':').any {
+            it.equals(full, ignoreCase = true) || it.equals(short, ignoreCase = true)
+        }
+        val state = when {
+            bound -> "ACTIVE"
+            listed -> "STUCK_ENABLED"
+            else -> "OFF"
+        }
+        val summary = when (state) {
+            "ACTIVE" -> {
+                val upSec = ((android.os.SystemClock.elapsedRealtime() - JarvisAccessibilityService.connectedAtMs) / 1000L).coerceAtLeast(0L)
+                "Active & working (${upSec}s uptime, ${JarvisAccessibilityService.eventsSeen.get()} events)."
+            }
+            "STUCK_ENABLED" -> {
+                val reason = JarvisAccessibilityService.lastDisconnectReason.ifBlank { "Android ne service bind nahi ki (app update/battery saver)." }
+                "Settings me ON hai, par Android ne service rok rakhi hai! $reason Toggle OFF → ON karo + Battery Unrestricted rakho."
+            }
+            else -> "Off hai. Settings → Accessibility → ANSH on karo (Android 13–16: pehle App Info → ⋮ → Allow restricted settings)."
+        }
+        return JSONObject()
+            .put("state", state)
+            .put("bound", bound)
+            .put("settingsListed", listed)
+            .put("globalEnabled", globalEnabled)
+            .put("summary", summary)
+            .toString()
+    }
+
+    private fun a11yUnavailableMessage(context: Context? = cachedAppContext): String {
+        val ctx = context ?: return "Enable Accessibility service first (or toggle OFF → ON if stuck)."
+        val health = runCatching { JSONObject(getAccessibilityHealthJson(ctx)) }.getOrNull()
+        return health?.optString("summary")?.takeIf { it.isNotBlank() }
+            ?: "Enable Accessibility service first."
     }
 
     /** True when notification listener access is granted to JarvisNotificationListener. */
@@ -263,7 +311,7 @@ object AnshNativeFacade {
      */
     fun readAccessibleScreenSummary(maxNodes: Int = 40): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Accessibility service is not enabled.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val snap = svc.snapshot()
         val items = org.json.JSONArray()
         snap.nodes
@@ -391,7 +439,7 @@ object AnshNativeFacade {
     /** Returns structured clickable, editable & scrollable screen controls (password fields excluded). */
     fun getAccessibleControlsJson(maxNodes: Int = 60): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Accessibility service is not enabled.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val snap = svc.snapshot()
         val items = org.json.JSONArray()
         snap.nodes
@@ -444,7 +492,7 @@ object AnshNativeFacade {
      *  stale-snapshot retry, and YouTube first-video support. */
     fun tapScreenElementByQuery(query: String, timeoutMs: Long = 5_000L): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Enable Accessibility service first.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val rawNeedle = query.trim().lowercase()
             .replace(Regex("\\b(button|icon|option|pe|par|ko)\\b"), " ")
             .replace(Regex("\\s+"), " ")
@@ -531,7 +579,7 @@ object AnshNativeFacade {
     /** Waits for YouTube search results and taps the first/best matching real video card to start playback. */
     fun tapFirstYouTubeVideo(queryHint: String, timeoutMs: Long = 6_000L): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Enable Accessibility service so I can auto-play videos.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val words = queryHint.lowercase()
             .split(Regex("[^a-z0-9]+"))
             .filter { it.length >= 2 && it !in setOf("song", "video", "official", "full", "on", "youtube", "play", "search", "ka", "ki", "ke") }
@@ -605,7 +653,7 @@ object AnshNativeFacade {
     /** Types [text] into the focused or first editable non-password field, optionally submitting Enter/Search. */
     fun typeIntoScreenField(text: String, submitEnter: Boolean = true, timeoutMs: Long = 3_000L): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Enable Accessibility service first.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val snap = svc.snapshotPreferOtherApp()
         val field = snap.nodes.firstOrNull { !it.password && it.editable && it.focused && it.enabled }
             ?: snap.nodes.firstOrNull { !it.password && it.editable && it.enabled }
@@ -653,7 +701,7 @@ object AnshNativeFacade {
     /** Scrolls the active screen `"down"` or `"up"`. */
     fun scrollScreen(direction: String, timeoutMs: Long = 2_500L): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Enable Accessibility service first.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val dir = if (direction.equals("up", ignoreCase = true)) "up" else "down"
         val latch = java.util.concurrent.CountDownLatch(1)
         var ok = false
@@ -670,7 +718,7 @@ object AnshNativeFacade {
     /** Triggers system Back or Home navigation instantly via Accessibility global action. */
     fun navigateGlobal(action: String, timeoutMs: Long = 2_000L): String {
         val svc = JarvisAccessibilityService.instance
-            ?: return JSONObject().put("ok", false).put("summary", "Enable Accessibility service first.").toString()
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage()).toString()
         val latch = java.util.concurrent.CountDownLatch(1)
         var ok = false
         var summary = ""
@@ -770,6 +818,324 @@ object AnshNativeFacade {
         val store = authStore(context)
         AUTH_SECRET_NAMES.forEach { name -> runCatching { store.delete(name) } }
     }
+
+    // ── Isolated Android Keystore store for paired Windows PC Companion bearer token ──
+
+    private fun pcStore(context: Context): SecureSecretStore = SecureSecretStore(
+        context = context.applicationContext,
+        keyAlias = "ansh.pc.companion.v1",
+        preferencesName = "ansh_pc_companion_ciphertexts_v1",
+        allowedNames = setOf("token"),
+        allowedPattern = null,
+    )
+
+    fun savePcCompanionToken(context: Context, token: String): Boolean = runCatching {
+        pcStore(context).set("token", token.trim())
+        true
+    }.getOrDefault(false)
+
+    fun readPcCompanionToken(context: Context): String? =
+        runCatching { pcStore(context).get("token") }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    fun clearPcCompanionToken(context: Context) {
+        runCatching { pcStore(context).delete("token") }
+    }
+
+    /**
+     * WhatsApp quick helper callable from both foreground UI and background VoiceService:
+     * 1. Replies inline via active WhatsApp notification `RemoteInput` when available (works minimized!).
+     * 2. Else resolves contact via `ContactsContract` (when `READ_CONTACTS` granted) or accepts raw digits.
+     * 3. Else uses `DirectActions.comm` when an Activity is attached (including WhatsApp's own search).
+     */
+    fun sendWhatsAppQuickJson(
+        activity: Activity?,
+        context: Context,
+        recipient: String,
+        message: String,
+    ): String {
+        val appCtx = context.applicationContext
+        val to = recipient.trim()
+        val text = message.trim()
+        if (to.isEmpty()) return JSONObject().put("ok", false).put("summary", "Kisko WhatsApp message bhejna hai? Naam ya number batao.").toString()
+        if (text.isEmpty()) return JSONObject().put("ok", false).put("summary", "Message text kya bhejna hai?").toString()
+
+        // 1. Fast path: reply to active WhatsApp notification (works even in background!).
+        val notifSvc = JarvisNotificationListener.instance
+        if (notifSvc != null) {
+            val match = notifSvc.items().firstOrNull { item ->
+                (item.pkg == "com.whatsapp" || item.pkg == "com.whatsapp.w4b") &&
+                    notifSvc.canReply(item.key) &&
+                    (item.title.equals(to, ignoreCase = true) ||
+                        item.title.contains(to, ignoreCase = true))
+            }
+            if (match != null && notifSvc.replyByKey(match.key, text)) {
+                return JSONObject()
+                    .put("ok", true)
+                    .put("summary", "WhatsApp notification reply bhej diya: ${match.title} — \"$text\"")
+                    .toString()
+            }
+        }
+
+        // 2. If Activity is attached, delegate to DirectActions.comm (full contact lookup + WA search + a11y send).
+        val rawDigitsHint = to.filter { it.isDigit() }
+        if (activity != null && rawDigitsHint.length < 10) {
+            val resolveRaw = resolveContactJson(activity, to, "whatsapp")
+            val resolved = runCatching { JSONObject(resolveRaw) }.getOrNull()
+            if (resolved != null && resolved.optBoolean("ok", false)) {
+                return sendApprovedCommJson(
+                    activity = activity,
+                    action = "message",
+                    name = resolved.optString("name", to),
+                    number = resolved.optString("number"),
+                    route = resolved.optString("route"),
+                    app = "whatsapp",
+                    text = text,
+                )
+            }
+            if (resolved != null && resolved.optString("summary").isNotBlank()) {
+                return resolved.toString()
+            }
+        }
+
+        // 3. Background fallback when Activity is null: resolve phone digits directly via ContactsContract + click-to-chat.
+        val pkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { p ->
+            runCatching { appCtx.packageManager.getPackageInfo(p, 0); true }.getOrDefault(false)
+        } ?: return JSONObject().put("ok", false).put("summary", "Phone me WhatsApp installed nahi mila.").toString()
+
+        val digitsOnly = to.filter { it.isDigit() }
+        var resolvedName = to
+        var resolvedNumber = if (digitsOnly.length >= 10) (if (to.trim().startsWith("+")) "+$digitsOnly" else digitsOnly) else ""
+        if (resolvedNumber.isBlank() &&
+            androidx.core.content.ContextCompat.checkSelfPermission(appCtx, android.Manifest.permission.READ_CONTACTS)
+            == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching {
+                val uri = android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+                val proj = arrayOf(
+                    android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER,
+                )
+                appCtx.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val name = c.getString(0).orEmpty()
+                        val num = c.getString(1).orEmpty()
+                        if (name.equals(to, ignoreCase = true) || name.contains(to, ignoreCase = true)) {
+                            resolvedName = name
+                            resolvedNumber = num
+                            if (name.equals(to, ignoreCase = true)) break
+                        }
+                    }
+                }
+            }
+        }
+        if (resolvedNumber.isBlank()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("summary", "\"$to\" ka number nahi mila. Contacts permission allow karo ya ANSH kholke try karo.")
+                .toString()
+        }
+        val cleanDigits = if (resolvedNumber.trim().startsWith("+")) {
+            resolvedNumber.filter { it.isDigit() }
+        } else {
+            val d = resolvedNumber.filter { it.isDigit() }
+            if (d.length == 10) {
+                val tm = appCtx.getSystemService(android.telephony.TelephonyManager::class.java)
+                val iso = listOf(tm?.networkCountryIso, tm?.simCountryIso, java.util.Locale.getDefault().country)
+                    .firstOrNull { !it.isNullOrBlank() }?.uppercase(java.util.Locale.ROOT) ?: "IN"
+                val e164 = android.telephony.PhoneNumberUtils.formatNumberToE164(resolvedNumber, iso)
+                e164?.filter { it.isDigit() } ?: "91$d"
+            } else d
+        }
+        val intent = Intent(
+            Intent.ACTION_VIEW,
+            android.net.Uri.parse("https://api.whatsapp.com/send?phone=$cleanDigits&text=${android.net.Uri.encode(text)}"),
+        ).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = runCatching { appCtx.startActivity(intent); true }.getOrDefault(false)
+        if (!opened) {
+            return JSONObject().put("ok", false).put("summary", "WhatsApp open nahi ho paaya.").toString()
+        }
+        val svc = JarvisAccessibilityService.instance
+        if (svc != null && !svc.isDeviceLocked()) {
+            val tapped = svc.clickInApp(pkg, "send", "Send", 6_000)
+            if (tapped) {
+                return JSONObject().put("ok", true).put("summary", "WhatsApp par $resolvedName ko message bhej diya: \"$text\"").toString()
+            }
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("summary", "WhatsApp chat khol diya ($resolvedName) message typed hai — Send tap kar do (Accessibility ON rakhoge to ANSH khud Send tap kar dega).")
+            .toString()
+    }
+
+    /**
+     * Direct phone calling callable from foreground UI or background VoiceService:
+     * - Resolves contact name via `ContactsContract` (or uses raw digits).
+     * - Emergency numbers always open dialer (Android OS security rule).
+     * - Uses `Intent.ACTION_CALL` immediately when `CALL_PHONE` is granted; else opens dialer.
+     */
+    fun makeCallQuickJson(
+        activity: Activity?,
+        context: Context,
+        recipient: String,
+    ): String {
+        val appCtx = context.applicationContext
+        val to = recipient.trim()
+        if (to.isEmpty()) return JSONObject().put("ok", false).put("summary", "Kisko call karna hai? Naam ya number batao.").toString()
+
+        val hasDigits = to.filter { it.isDigit() }
+        var resolvedName = to
+        var resolvedNumber = if (hasDigits.length >= 3 && to.all { it.isDigit() || it in "+- ()" }) to.trim() else ""
+
+        if (resolvedNumber.isBlank()) {
+            if (androidx.core.content.ContextCompat.checkSelfPermission(appCtx, android.Manifest.permission.READ_CONTACTS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                if (activity != null) {
+                    androidx.core.app.ActivityCompat.requestPermissions(activity, arrayOf(android.Manifest.permission.READ_CONTACTS, android.Manifest.permission.CALL_PHONE), 211)
+                }
+                return JSONObject().put("ok", false).put("summary", "Contacts permission allow karo taaki '$to' ka number mil sake.").toString()
+            }
+            val matches = mutableListOf<Pair<String, String>>()
+            runCatching {
+                val uri = android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+                val proj = arrayOf(
+                    android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER,
+                )
+                appCtx.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                    while (c.moveToNext()) {
+                        val name = c.getString(0).orEmpty().trim()
+                        val num = c.getString(1).orEmpty().trim()
+                        if (name.isEmpty() || num.isEmpty()) continue
+                        if (name.equals(to, ignoreCase = true) || name.contains(to, ignoreCase = true)) {
+                            matches.add(name to num)
+                        }
+                    }
+                }
+            }
+            val exact = matches.filter { it.first.equals(to, ignoreCase = true) }
+            val unique = (if (exact.isNotEmpty()) exact else matches).distinctBy { it.second.filter { c -> c.isDigit() }.takeLast(10) }
+            if (unique.isEmpty()) {
+                return JSONObject().put("ok", false).put("summary", "Contacts me '$to' nahi mila.").toString()
+            }
+            if (unique.size > 1 && exact.isEmpty()) {
+                val names = unique.take(4).joinToString(", ") { it.first }
+                return JSONObject().put("ok", false).put("summary", "Multiple contacts mile: $names. Exact naam batao.").toString()
+            }
+            resolvedName = unique.first().first
+            resolvedNumber = unique.first().second
+        }
+
+        val telUri = android.net.Uri.fromParts("tel", resolvedNumber, null)
+        val isEmergency = DirectMatch.isWellKnownEmergencyNumber(resolvedNumber) || runCatching {
+            val tm = appCtx.getSystemService(android.telephony.TelephonyManager::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                tm?.isEmergencyNumber(resolvedNumber) == true
+            } else {
+                @Suppress("DEPRECATION")
+                android.telephony.PhoneNumberUtils.isEmergencyNumber(resolvedNumber)
+            }
+        }.getOrDefault(false)
+
+        if (isEmergency) {
+            val dial = Intent(Intent.ACTION_DIAL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = runCatching { appCtx.startActivity(dial); true }.getOrDefault(false)
+            return JSONObject().put("ok", ok).put("summary", "Emergency number $resolvedNumber dialer me khol diya — Call tap karo.").toString()
+        }
+
+        val canCall = androidx.core.content.ContextCompat.checkSelfPermission(appCtx, android.Manifest.permission.CALL_PHONE) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (canCall) {
+            val callIntent = Intent(Intent.ACTION_CALL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val ok = runCatching { appCtx.startActivity(callIntent); true }.getOrDefault(false)
+            return JSONObject()
+                .put("ok", ok)
+                .put("summary", if (ok) "$resolvedName ($resolvedNumber) ko call laga diya." else "Call start nahi ho paaya.")
+                .toString()
+        }
+
+        if (activity != null) {
+            androidx.core.app.ActivityCompat.requestPermissions(activity, arrayOf(android.Manifest.permission.CALL_PHONE), 212)
+        }
+        val dialIntent = Intent(Intent.ACTION_DIAL, telUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { appCtx.startActivity(dialIntent) }
+        return JSONObject()
+            .put("ok", false)
+            .put("summary", "Direct calling ke liye Phone (CALL_PHONE) permission allow karo. Abhi dialer me $resolvedName khol diya hai.")
+            .toString()
+    }
+
+    /** Universal normalized swipe gesture (`up`, `down`, `left`, `right`, or custom coordinates). */
+    fun swipeScreenByDirection(context: Context, direction: String, timeoutMs: Long = 3_000L): String {
+        val svc = JarvisAccessibilityService.instance
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage(context)).toString()
+        val (x1, y1, x2, y2) = when (direction.trim().lowercase()) {
+            "up", "next", "next_reel", "reel" -> listOf(0.5f, 0.80f, 0.5f, 0.22f)
+            "down", "prev", "previous" -> listOf(0.5f, 0.25f, 0.5f, 0.80f)
+            "left" -> listOf(0.84f, 0.50f, 0.16f, 0.50f)
+            "right" -> listOf(0.16f, 0.50f, 0.84f, 0.50f)
+            else -> listOf(0.5f, 0.78f, 0.5f, 0.24f)
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        var summary = "Swiped $direction."
+        svc.swipeNormalizedFast(x1, y1, x2, y2, 240L) { r ->
+            ok = r.ok
+            summary = if (r.ok) "Swiped $direction." else r.summary
+            latch.countDown()
+        }
+        latch.await(timeoutMs.coerceIn(1_000L, 4_000L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        return JSONObject().put("ok", ok).put("summary", summary).toString()
+    }
+
+    /** Universal normalized coordinate tap (0..1) — works on ANY app including canvas/custom controls. */
+    fun tapNormalizedScreen(context: Context, nx: Float, ny: Float, longPress: Boolean = false, timeoutMs: Long = 3_000L): String {
+        val svc = JarvisAccessibilityService.instance
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage(context)).toString()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        var summary = ""
+        val cb: (JarvisAccessibilityService.ActionReceipt) -> Unit = { r ->
+            ok = r.ok
+            summary = r.summary
+            latch.countDown()
+        }
+        if (longPress) svc.longPressNormalizedFast(nx, ny, cb) else svc.tapNormalizedFast(nx, ny, cb)
+        latch.await(timeoutMs.coerceIn(1_000L, 4_000L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        return JSONObject().put("ok", ok).put("summary", summary.ifBlank { "Gesture timed out." }).toString()
+    }
+
+    /** Global Android actions: back, home, recents, notifications, quick_settings, lock_screen. */
+    fun runGlobalActionFast(context: Context, name: String): String {
+        val svc = JarvisAccessibilityService.instance
+            ?: return JSONObject().put("ok", false).put("summary", a11yUnavailableMessage(context)).toString()
+        val action = when (name.trim().lowercase()) {
+            "back" -> android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK
+            "home" -> android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME
+            "recents" -> android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS
+            "notifications" -> android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+            "quick_settings" -> android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
+            "lock_screen" -> if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
+            } else {
+                return JSONObject().put("ok", false).put("summary", "Lock screen needs Android 9+.").toString()
+            }
+            else -> return JSONObject().put("ok", false).put("summary", "Unknown global action: $name").toString()
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        var summary = ""
+        svc.goGlobalFast(action, "Done: $name.") { r ->
+            ok = r.ok
+            summary = r.summary
+            latch.countDown()
+        }
+        latch.await(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return JSONObject().put("ok", ok).put("summary", summary.ifBlank { "$name failed." }).toString()
+    }
+
+    /** Returns true if user pressed emergency STOP since [baselineSeq]. */
+    fun stopSequence(): Int = JarvisAccessibilityService.stopTapSeq.get()
 
     private fun openSettingsIntent(context: Context, intent: Intent) {
         runCatching {

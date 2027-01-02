@@ -73,6 +73,8 @@ import com.ansh.ai.integration.RustBridge
 import com.ansh.ai.notifications.AnshNotificationManager
 import com.ansh.ai.platform.VoiceEngine
 import com.ansh.ai.platform.device.DeviceInfoProvider
+import com.ansh.ai.platform.pc.PcCompanionClient
+import com.ansh.ai.platform.pc.PcStatusSnapshot
 import com.ansh.ai.platform.screen.ScreenShareService
 import com.ansh.ai.platform.security.BiometricHelper
 import com.ansh.ai.platform.tools.AnshToolRegistry
@@ -129,6 +131,15 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
     val navEvents: SharedFlow<String> = AnshVoiceHub.navEvents
 
     val screenShareState: StateFlow<ScreenShareState> = ScreenShareService.state
+
+    private val _pcStatus = MutableStateFlow(PcStatusSnapshot())
+    val pcStatus: StateFlow<PcStatusSnapshot> = _pcStatus.asStateFlow()
+
+    private val _pcScreenBytes = MutableStateFlow<ByteArray?>(null)
+    val pcScreenBytes: StateFlow<ByteArray?> = _pcScreenBytes.asStateFlow()
+
+    private val _pcBusy = MutableStateFlow(false)
+    val pcBusy: StateFlow<Boolean> = _pcBusy.asStateFlow()
 
     @Volatile private var activityRef: WeakReference<Activity>? = null
 
@@ -230,6 +241,9 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
             tvHost = prefs.tvHost,
             pcHost = prefs.pcHost,
             pcMac = prefs.pcMac,
+            pcPort = prefs.pcPort,
+            pcPairedName = prefs.pcPairedName,
+            pcPaired = PcCompanionClient.isPaired(appCtx),
             isHydrating = true,
         )
         // Hydrate Keystore checks, JSON stores, device info, routines & Rust bridge off main thread.
@@ -488,7 +502,9 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
             val matched = LocalToolRouter.match(cleaned)
             val reply = if (matched != null) {
                 val def = AnshToolRegistry.catalog.firstOrNull { it.id == matched.toolId }
-                if (def != null && def.risk == ToolRisk.HIGH) {
+                val needsConfirm = def != null && def.risk == ToolRisk.HIGH &&
+                    !(matched.toolId == "pc_power" && matched.query.equals("lock", ignoreCase = true))
+                if (needsConfirm && def != null) {
                     _uiState.update {
                         it.copy(
                             pendingConfirmation = PendingToolConfirmation(
@@ -549,7 +565,7 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { it.copy(messages = it.messages + reply, isSendingChat = false) }
             viewModelScope.launch(Dispatchers.IO) { prefs.appendMessages(listOf(reply)) }
-            if (_uiState.value.speakReplies && !reply.isError && secretRepo.readForRequest("geminiKey") != null) {
+            if (_uiState.value.speakReplies && !reply.isError && !voiceEngine.isLiveReady() && secretRepo.readForRequest("geminiKey") != null) {
                 voiceEngine.speakViaLive(
                     "Read this reply naturally and briefly in your voice without adding extra commentary: ${reply.content.take(700)}",
                     _uiState.value.speechLanguage,
@@ -594,8 +610,8 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearChatHistory() {
-        prefs.saveMessages(emptyList())
         _uiState.update { it.copy(messages = emptyList()) }
+        viewModelScope.launch(Dispatchers.IO) { prefs.saveMessages(emptyList()) }
         _events.tryEmit("Conversation history cleared.")
     }
 
@@ -709,6 +725,60 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(cameraAnalysis = CameraAnalysisState(isAnalyzing = true)) }
         viewModelScope.launch {
             val key = secretRepo.readForRequest("geminiKey")
+            val ocrText = runCatching { VisionAnalyzer.runOcrOnDevice(bitmap) }.getOrDefault("")
+            if (speakAnswer && !key.isNullOrBlank()) {
+                val jpeg = withContext(Dispatchers.Default) {
+                    try {
+                        val longest = maxOf(bitmap.width, bitmap.height).coerceAtLeast(1)
+                        val scaled = if (longest > 768) {
+                            val s = 768f / longest.toFloat()
+                            Bitmap.createScaledBitmap(
+                                bitmap,
+                                (bitmap.width * s).toInt().coerceAtLeast(1),
+                                (bitmap.height * s).toInt().coerceAtLeast(1),
+                                true,
+                            )
+                        } else bitmap
+                        try {
+                            java.io.ByteArrayOutputStream().use { out ->
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                                out.toByteArray()
+                            }
+                        } finally {
+                            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+                        }
+                    } finally {
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                    }
+                }
+                val prompt = buildString {
+                    append(question.ifBlank { "Describe what you see right now in front of the camera warmly and naturally in Hinglish." })
+                    if (ocrText.isNotBlank()) append("\nOn-device OCR text detected: ${ocrText.take(600)}")
+                }
+                voiceEngine.sendPromptWithImage(prompt, jpeg, _uiState.value.speechLanguage, streamMic = true)
+                val entry = VisualHistoryEntry(
+                    id = UUID.randomUUID().toString(),
+                    question = question.take(160),
+                    ocrSnippet = ocrText.take(300),
+                    answerSnippet = "Sent to Gemini Live voice vision.",
+                    timestampMs = System.currentTimeMillis(),
+                )
+                val nextVis = (listOf(entry) + _operatingState.value.visualHistory).take(40)
+                _operatingState.update { it.copy(visualHistory = nextVis) }
+                viewModelScope.launch(Dispatchers.IO) { prefs.saveVisualHistory(nextVis) }
+                recordAudit("camera_vision_live", question.take(80), true)
+                _uiState.update {
+                    it.copy(
+                        cameraAnalysis = CameraAnalysisState(
+                            isAnalyzing = false,
+                            lastOcrText = ocrText,
+                            lastAnswer = "",
+                            error = null,
+                        ),
+                    )
+                }
+                return@launch
+            }
             val result = try {
                 VisionAnalyzer.analyzeImage(
                     bitmap = bitmap,
@@ -736,16 +806,10 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     cameraAnalysis = CameraAnalysisState(
                         isAnalyzing = false,
-                        lastOcrText = result.ocrText,
+                        lastOcrText = result.ocrText.ifBlank { ocrText },
                         lastAnswer = result.explanation,
                         error = result.error,
                     ),
-                )
-            }
-            if (speakAnswer && result.error == null && !key.isNullOrBlank() && result.explanation.isNotBlank()) {
-                voiceEngine.speakViaLive(
-                    "Read this natural camera answer aloud warmly without adding extra commentary: ${result.explanation.take(700)}",
-                    _uiState.value.speechLanguage,
                 )
             }
         }
@@ -1214,8 +1278,8 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteMemory(id: String) {
         val next = _uiState.value.memories.filterNot { it.id == id }
-        prefs.saveMemories(next)
         _uiState.update { it.copy(memories = next) }
+        viewModelScope.launch(Dispatchers.IO) { prefs.saveMemories(next) }
     }
 
     fun saveArtifact(title: String, language: String, content: String) {
@@ -1228,15 +1292,15 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
             createdAtMs = System.currentTimeMillis(),
         )
         val next = listOf(item) + _uiState.value.artifacts
-        prefs.saveArtifacts(next)
         _uiState.update { it.copy(artifacts = next) }
+        viewModelScope.launch(Dispatchers.IO) { prefs.saveArtifacts(next) }
         _events.tryEmit("Saved to Artifacts.")
     }
 
     fun deleteArtifact(id: String) {
         val next = _uiState.value.artifacts.filterNot { it.id == id }
-        prefs.saveArtifacts(next)
         _uiState.update { it.copy(artifacts = next) }
+        viewModelScope.launch(Dispatchers.IO) { prefs.saveArtifacts(next) }
     }
 
     fun copyText(label: String, text: String) {
@@ -1363,6 +1427,81 @@ class AnshViewModel(application: Application) : AndroidViewModel(application) {
             val summary = runCatching { JSONObject(raw).optString("summary") }.getOrNull()
                 ?.takeIf { it.isNotBlank() } ?: "Wake-on-LAN packet sent."
             _events.tryEmit(summary)
+        }
+    }
+
+    fun pairPc(host: String, portStr: String, pin: String) {
+        if (_pcBusy.value) return
+        val port = portStr.trim().toIntOrNull()?.coerceIn(1, 65535) ?: 8787
+        _pcBusy.value = true
+        viewModelScope.launch {
+            val res = PcCompanionClient.pair(appCtx, host, port, pin)
+            _pcBusy.value = false
+            _uiState.update {
+                it.copy(
+                    pcHost = prefs.pcHost,
+                    pcPort = prefs.pcPort,
+                    pcPairedName = prefs.pcPairedName,
+                    pcPaired = PcCompanionClient.isPaired(appCtx),
+                )
+            }
+            _events.tryEmit(res.summary)
+            recordAudit("pc_pair", res.summary.take(80), res.ok)
+            if (res.ok) refreshPcStatus()
+        }
+    }
+
+    fun unpairPc() {
+        PcCompanionClient.unpair(appCtx)
+        _pcScreenBytes.value = null
+        _pcStatus.value = PcStatusSnapshot(online = false, paired = false, error = "Unpaired.")
+        _uiState.update { it.copy(pcPaired = false, pcPairedName = "") }
+        _events.tryEmit("PC unpaired.")
+    }
+
+    fun refreshPcStatus() {
+        viewModelScope.launch {
+            val st = PcCompanionClient.fetchStatus(appCtx)
+            _pcStatus.value = st
+            _uiState.update {
+                it.copy(
+                    pcPaired = st.paired,
+                    pcPairedName = if (st.host.isNotBlank()) st.host else it.pcPairedName,
+                )
+            }
+        }
+    }
+
+    fun capturePcScreen() {
+        viewModelScope.launch {
+            val res = PcCompanionClient.captureScreen(appCtx)
+            res.onSuccess { bytes ->
+                _pcScreenBytes.value = bytes
+            }.onFailure { err ->
+                _events.tryEmit(err.message ?: "PC screen capture failed.")
+            }
+        }
+    }
+
+    fun runPcAction(kind: String, value: String = "", intVal: Int = 0, nx: Float = 0.5f, ny: Float = 0.5f) {
+        viewModelScope.launch {
+            val r = when (kind) {
+                "app" -> PcCompanionClient.openApp(appCtx, value)
+                "url" -> PcCompanionClient.openUrl(appCtx, value)
+                "volume" -> PcCompanionClient.volume(appCtx, value, intVal)
+                "media" -> PcCompanionClient.media(appCtx, value)
+                "key" -> PcCompanionClient.pressKey(appCtx, value)
+                "type" -> PcCompanionClient.typeText(appCtx, value)
+                "click" -> PcCompanionClient.mouse(appCtx, value.ifBlank { "click" }, nx, ny)
+                "power" -> PcCompanionClient.power(appCtx, value)
+                else -> com.ansh.ai.platform.pc.PcActionReply(false, "Unknown PC action.")
+            }
+            recordAudit("pc_$kind", "$value ${if (intVal > 0) intVal else ""}".trim().take(60), r.ok)
+            _events.tryEmit(r.summary)
+            if (kind == "app" || kind == "url" || kind == "click" || kind == "key" || kind == "type") {
+                kotlinx.coroutines.delay(if (kind == "app" || kind == "url") 800L else 280L)
+                capturePcScreen()
+            }
         }
     }
 

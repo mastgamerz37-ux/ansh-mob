@@ -13,8 +13,11 @@ import com.jarvis.phone.AnshNativeFacade
 import java.lang.ref.WeakReference
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Shared application-scoped voice holder so Home-button Assist overlay, background
@@ -37,6 +40,20 @@ object AnshVoiceHub {
 
     private val _navEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val navEvents: SharedFlow<String> = _navEvents.asSharedFlow()
+
+    private val _cameraStreaming = MutableStateFlow(false)
+    val cameraStreaming: StateFlow<Boolean> = _cameraStreaming.asStateFlow()
+
+    private val _screenStreaming = MutableStateFlow(false)
+    val screenStreaming: StateFlow<Boolean> = _screenStreaming.asStateFlow()
+
+    fun setCameraStreaming(active: Boolean) { _cameraStreaming.value = active }
+    fun setScreenStreaming(active: Boolean) { _screenStreaming.value = active }
+
+    fun isLiveReady(): Boolean = engine?.isLiveReady() == true
+
+    fun sendRealtimeImageFrame(jpegBytes: ByteArray): Boolean =
+        engine?.sendRealtimeImageFrame(jpegBytes) == true
 
     fun emitNavigate(route: String) {
         _navEvents.tryEmit(route)
@@ -98,7 +115,10 @@ object AnshVoiceHub {
                         "see_screen (captures live screenshot + Accessibility tree & explains what is on the phone screen like Gemini), " +
                         "flashlight_on/off, volume_up/down, volume_set (0-100%), mute/unmute, media controls, dnd, ringer, brightness, brightness_auto, " +
                         "device_status (battery/storage/RAM/network), clipboard_read, open_camera, daily_briefing, summarize_url, set_timer, set_alarm, and web_search. " +
-                        "Never silently send messages or place calls without user confirmation. " +
+                        "WHATSAPP, CALLING & UNIVERSAL APP CONTROL: You have make_call (direct phone call by name or number), whatsapp_message (recipient + message), and phone_task(goal) — an autonomous step-by-step controller that works across EVERY installed Android app (Instagram, WhatsApp, Chrome, shopping, Settings, payment app navigation, custom apps, etc.), plus screen_swipe, screen_tap_xy, screen_long_press, screen_open_notifications, screen_open_quick_settings, and screen_recents. " +
+                        "IMPORTANT: When the user asks to DO something inside ANY app (NOT just open it), NEVER stop at open_app — ALWAYS call phone_task with their full goal! For direct phone calls ('Rahul ko call karo'), ALWAYS call make_call (never just open_app 'phone'). Safety: phone_task navigates every app freely including payment apps, but stops right before irreversible final Pay/Transfer/PIN/Delete taps for user confirmation. " +
+                        "PC CONTROL: You also have full paired Windows PC control tools: pc_status, pc_open_app, pc_open_url, pc_volume, pc_media, pc_screenshot, pc_type, pc_key, and pc_power (ALWAYS ask quick verbal confirmation before pc_power restart, shutdown, or sleep; lock is safe immediately). " +
+                        "LIVE VISION: When the user shares their camera or phone screen, JPEG video frames stream directly into THIS live session — describe what you actually see naturally and concisely in Hinglish/Hindi/English right away (e.g. 'Haan, mujhe camera me ... dikh raha hai'). Never say you cannot see the camera/screen if frames are arriving. " +
                         "When user says 'open YouTube and search/play X', ALWAYS call youtube_play immediately. When user asks to click/tap any button or look at their phone screen, call screen_tap or see_screen immediately and confirm naturally in Hinglish.$memText"
                 },
                 onTurnTranscript = { userText, assistantText ->

@@ -45,6 +45,13 @@ class VoiceEngine(
         initialPrompt: String? = null,
     ) = manager.startLiveSession(language, streamMic, initialPrompt)
 
+    fun isLiveReady(): Boolean = manager.isLiveReady()
+
+    fun sendRealtimeImageFrame(jpegBytes: ByteArray): Boolean = manager.sendRealtimeImageFrame(jpegBytes)
+
+    fun sendPromptWithImage(prompt: String, jpegBytes: ByteArray, language: SpeechLanguage, streamMic: Boolean = true) =
+        manager.sendPromptWithImage(prompt, jpegBytes, language, streamMic)
+
     fun speakViaLive(text: String, language: SpeechLanguage) = manager.speakViaLive(text, language)
 
     fun setMuted(isMuted: Boolean) = manager.setMuted(isMuted)

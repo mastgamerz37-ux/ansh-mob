@@ -74,14 +74,14 @@ class GestureLatch(
         if (neutral) {
             if (neutralAt == null) neutralAt = nowMs
             neutralSamples++
-            if (nowMs - neutralAt!! >= releaseMs && neutralSamples >= 3) {
+            if (neutralAt?.let { nowMs - it >= releaseMs } == true && neutralSamples >= 3) {
                 emitted = false
                 needsNeutral = false
             }
         } else { neutralAt = null; neutralSamples = 0 }
         if (gesture == GestureRecognition.Gesture.UNKNOWN) {
             if (interruptedAt == null) interruptedAt = nowMs
-            if (neutral || nowMs - interruptedAt!! > 180) clearHold()
+            if (neutral || interruptedAt?.let { nowMs - it > 180 } == true) clearHold()
             lastMatch = null
             return null
         }

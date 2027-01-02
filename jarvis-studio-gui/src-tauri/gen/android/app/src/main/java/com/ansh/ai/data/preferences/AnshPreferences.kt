@@ -53,6 +53,14 @@ class AnshPreferences(context: Context) {
         get() = prefs.getString("pc_mac", "")?.trim().orEmpty()
         set(value) { prefs.edit().putString("pc_mac", value.trim()).apply() }
 
+    var pcPort: Int
+        get() = prefs.getInt("pc_port", 8787).coerceIn(1, 65535)
+        set(value) { prefs.edit().putInt("pc_port", value.coerceIn(1, 65535)).apply() }
+
+    var pcPairedName: String
+        get() = prefs.getString("pc_paired_name", "")?.trim().orEmpty()
+        set(value) { prefs.edit().putString("pc_paired_name", value.trim()).apply() }
+
     var userName: String
         get() = prefs.getString(KEY_USER_NAME, "Ansh")?.trim()?.takeIf { it.isNotEmpty() } ?: "Ansh"
         set(value) { prefs.edit().putString(KEY_USER_NAME, value.trim().ifEmpty { "Ansh" }).apply() }

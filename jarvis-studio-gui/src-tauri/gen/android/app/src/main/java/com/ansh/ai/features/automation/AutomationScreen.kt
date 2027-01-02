@@ -318,10 +318,16 @@ fun AutomationScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
+                            val a11yState = uiState.permissions.accessibilityState
+                            val a11yTint = when (a11yState) {
+                                "ACTIVE" -> AnshSuccess
+                                "STUCK_ENABLED" -> AnshAmber
+                                else -> AnshError
+                            }
                             AnshIconBadge(
                                 icon = Icons.Rounded.AccessibilityNew,
-                                tint = AnshSuccess,
-                                containerColor = AnshSuccessDim,
+                                tint = a11yTint,
+                                containerColor = a11yTint.copy(alpha = 0.14f),
                                 size = 40.dp,
                                 iconSize = 20.dp,
                             )
@@ -332,14 +338,14 @@ fun AutomationScreen(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = if (uiState.permissions.accessibility) {
-                                        "Enabled  ·  Manage Android access"
-                                    } else {
-                                        "Off  ·  Manage Android access"
+                                    text = when (a11yState) {
+                                        "ACTIVE" -> "Active & working · Controls every app"
+                                        "STUCK_ENABLED" -> "ON in Settings, but stopped by Android! Toggle OFF → ON"
+                                        else -> "Off · Tap to enable full phone control"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
+                                    color = if (a11yState == "STUCK_ENABLED") AnshAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -349,6 +355,21 @@ fun AutomationScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp),
                             )
+                        }
+                        if (uiState.permissions.accessibilityState == "STUCK_ENABLED") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(onClick = onOpenAccessibility, modifier = Modifier.weight(1f)) {
+                                    Text("Toggle OFF→ON", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
+                                    Text("Battery Fix", maxLines = 1, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
